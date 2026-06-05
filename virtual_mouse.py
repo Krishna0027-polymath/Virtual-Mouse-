@@ -21,29 +21,115 @@ import os
 from datetime import datetime
 import urllib.request
 import winsound
+import zipfile
 
 # Safety 
 pyautogui.FAILSAFE = False
 pyautogui.PAUSE = 0  # Remove default pause for responsiveness
 
-# Download hand_landmarker.task if it doesn't exist
-model_path = 'hand_landmarker.task'
-if not os.path.exists(model_path):
+MODEL_URL = "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task"
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+model_path = os.path.join(SCRIPT_DIR, "hand_landmarker.task")
+
+
+def is_valid_task_model(path):
+    """MediaPipe's native loader expects a zip archive starting at byte 0."""
+    if not os.path.exists(path) or os.path.getsize(path) < 1024 * 1024:
+        return False
+
+    with open(path, "rb") as model_file:
+        if model_file.read(2) != b"PK":
+            return False
+
+    return zipfile.is_zipfile(path)
+
+
+def repair_task_model_header(path):
+    if not os.path.exists(path):
+        return
+
+    with open(path, "rb") as model_file:
+        model_data = model_file.read()
+
+    zip_header = model_data.find(b"PK\x03\x04", 0, 32)
+    if zip_header > 0:
+        with open(path, "wb") as model_file:
+            model_file.write(model_data[zip_header:])
+
+
+def repack_task_model(path):
+    tmp_path = path + ".repacked"
+    if os.path.exists(tmp_path):
+        os.remove(tmp_path)
+
+    with zipfile.ZipFile(path, "r") as source_zip:
+        with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_STORED) as clean_zip:
+            for item in source_zip.infolist():
+                clean_zip.writestr(item.filename, source_zip.read(item.filename))
+
+    if not is_valid_task_model(tmp_path):
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise RuntimeError("Repacked hand_landmarker.task is not a valid MediaPipe model.")
+
+    os.replace(tmp_path, path)
+
+
+def ensure_hand_landmarker_model(path):
+    repair_task_model_header(path)
+    if is_valid_task_model(path):
+        return
+
     print("Downloading hand_landmarker.task model...")
-    url = "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task"
-    urllib.request.urlretrieve(url, model_path)
+    tmp_path = path + ".download"
+    if os.path.exists(tmp_path):
+        os.remove(tmp_path)
+
+    urllib.request.urlretrieve(MODEL_URL, tmp_path)
+    repair_task_model_header(tmp_path)
+    repack_task_model(tmp_path)
+    if not is_valid_task_model(tmp_path):
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise RuntimeError("Downloaded hand_landmarker.task is not a valid MediaPipe model.")
+
+    os.replace(tmp_path, path)
     print("Model downloaded successfully.")
 
-# MediaPipe setup - using tasks API
-base_options = python.BaseOptions(model_asset_path=model_path)
-options = vision.HandLandmarkerOptions(
-    base_options=base_options,
-    num_hands=1,
-    min_hand_detection_confidence=0.75,
-    min_hand_presence_confidence=0.75,
-    min_tracking_confidence=0.75
-)
-hand_detector = vision.HandLandmarker.create_from_options(options)
+
+ensure_hand_landmarker_model(model_path)
+
+
+def create_hand_detector():
+    last_error = None
+    for attempt in range(2):
+        try:
+            base_options = python.BaseOptions(model_asset_path=model_path)
+            options = vision.HandLandmarkerOptions(
+                base_options=base_options,
+                num_hands=1,
+                min_hand_detection_confidence=0.75,
+                min_hand_presence_confidence=0.75,
+                min_tracking_confidence=0.75
+            )
+            return vision.HandLandmarker.create_from_options(options)
+        except RuntimeError as error:
+            last_error = error
+            if attempt == 0 and "zip archive" in str(error):
+                print("Rebuilding hand_landmarker.task archive for MediaPipe...")
+                repack_task_model(model_path)
+                continue
+            break
+
+    raise RuntimeError(f"MediaPipe HandLandmarker could not be created: {last_error}")
+
+
+def detect_hands(rgb_frame):
+    mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_frame)
+    return hand_detector.detect(mp_image)
+
+
+hand_detector = create_hand_detector()
 
 # Screen dimensions
 SCREEN_W, SCREEN_H = pyautogui.size()
@@ -64,6 +150,8 @@ PINKY_MCP    = 17
 SMOOTHING          = 2          # Exponential smoothing frames (higher = smoother)
 PINCH_THRESHOLD    = 0.045      # Fraction of hand width
 CLICK_COOLDOWN     = 0.35       # Seconds between clicks
+SCROLL_COOLDOWN    = 0.15       # Seconds between scroll steps while holding pose
+FINGER_DIR_MARGIN  = 0.04       # Minimum tip-to-knuckle gap for up/down poses
 DOUBLE_PINCH_GAP   = 0.40       # Max seconds between two pinches for right-click
 FIST_OPEN_TIMEOUT  = 1.2        # Max seconds between close and open for screenshot
 MARGIN_FRAC        = 0.02       # Crop margin to improve mapping accuracy
@@ -74,7 +162,6 @@ smooth_x, smooth_y = 0, 0
 
 last_click_time    = 0.0
 
-prev_fingers_y     = 0.0
 last_scroll_time   = 0.0
 
 palm_open_time     = 0.0
@@ -98,6 +185,22 @@ def finger_up(detection_result, tip, mcp):
     if tip_lm is None or mcp_lm is None:
         return False
     return tip_lm.y < mcp_lm.y
+
+def finger_points_up(detection_result, tip, mcp):
+    """True when the finger is extended upward in the camera view."""
+    tip_lm = lm(detection_result, tip)
+    mcp_lm = lm(detection_result, mcp)
+    if tip_lm is None or mcp_lm is None:
+        return False
+    return tip_lm.y < mcp_lm.y - FINGER_DIR_MARGIN
+
+def finger_points_down(detection_result, tip, mcp):
+    """True when the finger is extended downward in the camera view."""
+    tip_lm = lm(detection_result, tip)
+    mcp_lm = lm(detection_result, mcp)
+    if tip_lm is None or mcp_lm is None:
+        return False
+    return tip_lm.y > mcp_lm.y + FINGER_DIR_MARGIN
 
 def all_fingers_down(detection_result):
     """True when all four fingers are curled (fist)."""
@@ -140,31 +243,27 @@ def all_fingers_up(detection_result):
     thumb  = finger_up(detection_result, THUMB_TIP, WRIST)
     return index and middle and ring and pinky and thumb
 
-def get_fingers_center_y(detection_result):
-    """Get the average Y position of all fingertips."""
-    tips = [INDEX_TIP, MIDDLE_TIP, RING_TIP, PINKY_TIP, THUMB_TIP]
-    y_coords = []
-    for tip in tips:
-        lm_point = lm(detection_result, tip)
-        if lm_point is not None:
-            y_coords.append(lm_point.y)
-    return np.mean(y_coords) if y_coords else 0.5
+def four_fingers_point_up(detection_result):
+    """Check if index, middle, ring, and pinky point upward."""
+    return all(
+        finger_points_up(detection_result, tip, mcp)
+        for tip, mcp in [(INDEX_TIP, INDEX_MCP), (MIDDLE_TIP, MIDDLE_MCP),
+                         (RING_TIP, RING_MCP), (PINKY_TIP, PINKY_MCP)]
+    )
 
-def detect_scroll_down(detection_result, prev_y, now, last_scroll_time):
-    """Check if all fingers are moving down for scroll."""
-    if not all_fingers_up(detection_result):
-        return False
-    curr_y = get_fingers_center_y(detection_result)
-    # Fingers moving down (Y increasing) and enough time has passed
-    return curr_y > prev_y + 0.05 and (now - last_scroll_time) > 0.2
+def four_fingers_point_down(detection_result):
+    """Check if index, middle, ring, and pinky point downward."""
+    return all(
+        finger_points_down(detection_result, tip, mcp)
+        for tip, mcp in [(INDEX_TIP, INDEX_MCP), (MIDDLE_TIP, MIDDLE_MCP),
+                         (RING_TIP, RING_MCP), (PINKY_TIP, PINKY_MCP)]
+    )
 
-def detect_scroll_up(detection_result, prev_y, now, last_scroll_time):
-    """Check if all fingers are moving up for scroll."""
-    if not all_fingers_up(detection_result):
-        return False
-    curr_y = get_fingers_center_y(detection_result)
-    # Fingers moving up (Y decreasing) and enough time has passed
-    return curr_y < prev_y - 0.05 and (now - last_scroll_time) > 0.2
+def detect_scroll_up(detection_result, now, last_scroll_time):
+    return four_fingers_point_up(detection_result) and (now - last_scroll_time) > SCROLL_COOLDOWN
+
+def detect_scroll_down(detection_result, now, last_scroll_time):
+    return four_fingers_point_down(detection_result) and (now - last_scroll_time) > SCROLL_COOLDOWN
 
 def palm_center_x(detection_result):
     """Normalised X of the palm centroid."""
@@ -234,7 +333,7 @@ def main():
     global smooth_x, smooth_y
     global last_click_time
     global palm_was_open, palm_open_time, screenshot_pending
-    global prev_fingers_y, last_scroll_time
+    global last_scroll_time
 
     cap = cv2.VideoCapture(0)
     cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
@@ -267,9 +366,7 @@ def main():
         frame = cv2.flip(frame, 1)  # Mirror for natural feel
         rgb   = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         
-        # Detect hand landmarks using tasks API
-        mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
-        detection_result = hand_detector.detect(mp_image)
+        detection_result = detect_hands(rgb)
 
         gesture = "-"
 
@@ -289,25 +386,18 @@ def main():
                         prev_y = int(prev_lm.y * frame.shape[0])
                         cv2.line(frame, (prev_x, prev_y), (x, y), (0, 255, 0), 1)
 
-            # ── Scroll: All fingers moving up or down ────────────────
-            fingers_center_y = get_fingers_center_y(detection_result)
-            
-            if detect_scroll_down(detection_result, prev_fingers_y, now, last_scroll_time):
+            # Scroll when all four fingers are held downward or upward.
+            if detect_scroll_down(detection_result, now, last_scroll_time):
                 pyautogui.scroll(-5)
                 gesture = "SCROLL DOWN"
                 print("     Scroll down")
                 last_scroll_time = now
-                prev_fingers_y = fingers_center_y
             
-            elif detect_scroll_up(detection_result, prev_fingers_y, now, last_scroll_time):
+            elif detect_scroll_up(detection_result, now, last_scroll_time):
                 pyautogui.scroll(5)
                 gesture = "SCROLL UP"
                 print("     Scroll up")
                 last_scroll_time = now
-                prev_fingers_y = fingers_center_y
-            
-            else:
-                prev_fingers_y = fingers_center_y
             
             # ── Screenshot: Palm open (all fingers up) ────────────────
             palm_open = all_fingers_up(detection_result)
@@ -376,6 +466,8 @@ def main():
             break
 
     cap.release()
+    if hasattr(hand_detector, "close"):
+        hand_detector.close()
     cv2.destroyAllWindows()
     print("\n  Virtual Mouse stopped.")
 
